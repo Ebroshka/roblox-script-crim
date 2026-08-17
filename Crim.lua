@@ -14,6 +14,134 @@ local Camera = workspace.CurrentCamera
 -- Глобальный список союзников
 _G.TeamList = {}
 
+---------------------------------------------------------
+-- 0. Общие утилиты (UI, ESP, поиск объектов)
+---------------------------------------------------------
+
+local Util = {}
+
+function Util.GetCenterOfScreen()
+    return Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+end
+
+function Util.WorldToScreen(worldPosition)
+    local screenPos, onScreen = Camera:WorldToViewportPoint(worldPosition)
+    return Vector2.new(screenPos.X, screenPos.Y), onScreen, screenPos
+end
+
+-- Тоггл, который пишет своё значение прямо в таблицу настроек
+function Util.BindToggle(section, id, options, settings, key, onChanged)
+    return section:AddToggle(id, options):OnChanged(function(v)
+        settings[key] = v
+        if onChanged then onChanged(v) end
+    end)
+end
+
+-- Слайдер размера шрифта (settings.TextSize)
+function Util.AddTextSizeSlider(section, id, options, settings)
+    return section:AddSlider(id, {
+        Title = options.Title,
+        Description = options.Description,
+        Default = settings.TextSize,
+        Min = options.Min or 8,
+        Max = options.Max or 26,
+        Rounding = 0,
+        Callback = function(v) settings.TextSize = v end
+    })
+end
+
+function Util.NewESPText(color)
+    local text = Drawing.new("Text")
+    text.Visible = false
+    text.Center = true
+    text.Outline = true
+    if color then text.Color = color end
+    return text
+end
+
+function Util.NewHighlight(fillColor)
+    local highlight = Instance.new("Highlight")
+    highlight.Enabled = false
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    if fillColor then
+        highlight.FillColor = fillColor
+        highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+        highlight.FillTransparency = 0.5
+        highlight.OutlineTransparency = 0
+    end
+    return highlight
+end
+
+function Util.GetObjectDrawables(store, key, color)
+    local data = store[key]
+    if not data then
+        data = { Text = Util.NewESPText(color), Highlight = Util.NewHighlight(color) }
+        store[key] = data
+    end
+    return data
+end
+
+function Util.HideObjectDrawables(data)
+    data.Text.Visible = false
+    data.Highlight.Enabled = false
+end
+
+function Util.RemoveObjectDrawables(store, key)
+    local data = store[key]
+    if not data then return end
+    if data.Text then data.Text:Remove() end
+    if data.Highlight then data.Highlight:Destroy() end
+    store[key] = nil
+end
+
+-- Общий рендер ESP объектов мира: текст в точке пивота + опциональный чамс
+-- config: { Enabled, Label, Color, TextSize, Highlight }
+function Util.RenderObjectESP(store, object, config)
+    local data = Util.GetObjectDrawables(store, object, config.Color)
+
+    if not config.Enabled then
+        Util.HideObjectDrawables(data)
+        return data
+    end
+
+    local screenPos, onScreen = Util.WorldToScreen(object:GetPivot().Position)
+    if not onScreen then
+        Util.HideObjectDrawables(data)
+        return data
+    end
+
+    data.Text.Size = config.TextSize
+    data.Text.Text = config.Label
+    data.Text.Color = config.Color
+    data.Text.Position = screenPos
+    data.Text.Visible = true
+
+    if config.Highlight then
+        data.Highlight.Parent = object
+        data.Highlight.FillColor = config.Color
+        data.Highlight.Enabled = true
+    else
+        data.Highlight.Enabled = false
+    end
+
+    return data
+end
+
+-- Папка внутри workspace.Filter (с фоллбэком на глобальный поиск)
+function Util.GetFilterFolder(folderName)
+    local filterFolder = workspace:FindFirstChild("Filter")
+    if filterFolder then
+        return filterFolder:FindFirstChild(folderName)
+    end
+    return workspace:FindFirstChild(folderName, true)
+end
+
+-- Папка внутри workspace.Map
+function Util.GetMapFolder(folderName)
+    local map = workspace:FindFirstChild("Map")
+    return map and map:FindFirstChild(folderName)
+end
+
 -- Создание главного окна
 local Window = Fluent:CreateWindow({
     Title = "Wywerus",
@@ -60,17 +188,9 @@ local AimSettings = {
 
 local AimSection = Tabs.Aimbot:AddSection("Aim Assist Settings")
 
-AimSection:AddToggle("Aim_Enabled", { Title = "Enable Aim Assist", Default = false }):OnChanged(function(v)
-    AimSettings.Enabled = v
-end)
-
-AimSection:AddToggle("Aim_WallCheck", { Title = "Wall Check (Проверка стен)", Default = true }):OnChanged(function(v)
-    AimSettings.WallCheck = v
-end)
-
-AimSection:AddToggle("Aim_DrawFOV", { Title = "Draw FOV Circle", Default = true }):OnChanged(function(v)
-    AimSettings.DrawFOV = v
-end)
+Util.BindToggle(AimSection, "Aim_Enabled", { Title = "Enable Aim Assist", Default = false }, AimSettings, "Enabled")
+Util.BindToggle(AimSection, "Aim_WallCheck", { Title = "Wall Check (Проверка стен)", Default = true }, AimSettings, "WallCheck")
+Util.BindToggle(AimSection, "Aim_DrawFOV", { Title = "Draw FOV Circle", Default = true }, AimSettings, "DrawFOV")
 
 AimSection:AddSlider("Aim_FOV", {
     Title = "FOV Radius",
@@ -97,27 +217,21 @@ AimSection:AddSlider("Aim_Smoothness", {
 
 local BoneOptions = { "Head", "HumanoidRootPart", "Torso", "UpperTorso", "LowerTorso" }
 
-AimSection:AddDropdown("Aim_Priority1", {
-    Title = "Priority 1 (70% Шанс)",
-    Description = "Основная кость для наводки",
-    Values = BoneOptions,
-    Multi = false,
-    Default = 1,
-    Callback = function(v)
-        AimSettings.Priority1 = v
-    end
-})
+local function AddBonePriorityDropdown(id, title, description, default, key)
+    AimSection:AddDropdown(id, {
+        Title = title,
+        Description = description,
+        Values = BoneOptions,
+        Multi = false,
+        Default = default,
+        Callback = function(v)
+            AimSettings[key] = v
+        end
+    })
+end
 
-AimSection:AddDropdown("Aim_Priority2", {
-    Title = "Priority 2 (30% Шанс)",
-    Description = "Вторичная кость для наводки",
-    Values = BoneOptions,
-    Multi = false,
-    Default = 2,
-    Callback = function(v)
-        AimSettings.Priority2 = v
-    end
-})
+AddBonePriorityDropdown("Aim_Priority1", "Priority 1 (70% Шанс)", "Основная кость для наводки", 1, "Priority1")
+AddBonePriorityDropdown("Aim_Priority2", "Priority 2 (30% Шанс)", "Вторичная кость для наводки", 2, "Priority2")
 
 -- Отрисовка FOV
 local FOVCircle = Drawing.new("Circle")
@@ -126,10 +240,6 @@ FOVCircle.Color = Color3.fromRGB(255, 0, 0)
 FOVCircle.Filled = false
 FOVCircle.Transparency = 0.7
 FOVCircle.Visible = false
-
-local function GetCenterOfScreen()
-    return Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
-end
 
 -- Функция проверки видимости цели
 local function IsPartVisible(targetPart, targetCharacter)
@@ -204,8 +314,15 @@ local function PickBoneForTarget(character)
     return bone
 end
 
+-- Дистанция от центра экрана до видимой кости (nil, если не видна)
+local function GetScreenDistanceToBone(bone, character, centerScreen)
+    local screenPos, onScreen = Util.WorldToScreen(bone.Position)
+    if not onScreen or not IsPartVisible(bone, character) then return nil end
+    return (screenPos - centerScreen).Magnitude
+end
+
 local function GetCurrentTargetPart()
-    local centerScreen = GetCenterOfScreen()
+    local centerScreen = Util.GetCenterOfScreen()
     local maxDistance = AimSettings.FOV * 10
 
     if currentLockedPlayer and currentLockedPart then
@@ -213,12 +330,9 @@ local function GetCurrentTargetPart()
         local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 
         if character and humanoid and humanoid.Health > 0 and currentLockedPart:IsDescendantOf(character) then
-            local screenPos, onScreen = Camera:WorldToViewportPoint(currentLockedPart.Position)
-            if onScreen and IsPartVisible(currentLockedPart, character) then
-                local distance = (Vector2.new(screenPos.X, screenPos.Y) - centerScreen).Magnitude
-                if distance <= maxDistance then
-                    return currentLockedPart
-                end
+            local distance = GetScreenDistanceToBone(currentLockedPart, character, centerScreen)
+            if distance and distance <= maxDistance then
+                return currentLockedPart
             end
         end
     end
@@ -237,14 +351,11 @@ local function GetCurrentTargetPart()
             if character and humanoid and humanoid.Health > 0 then
                 local candidateBone = PickBoneForTarget(character)
                 if candidateBone then
-                    local screenPos, onScreen = Camera:WorldToViewportPoint(candidateBone.Position)
-                    if onScreen and IsPartVisible(candidateBone, character) then
-                        local distance = (Vector2.new(screenPos.X, screenPos.Y) - centerScreen).Magnitude
-                        if distance < shortestDistance then
-                            shortestDistance = distance
-                            closestPlayer = player
-                            closestBone = candidateBone
-                        end
+                    local distance = GetScreenDistanceToBone(candidateBone, character, centerScreen)
+                    if distance and distance < shortestDistance then
+                        shortestDistance = distance
+                        closestPlayer = player
+                        closestBone = candidateBone
                     end
                 end
             end
@@ -261,8 +372,8 @@ local function GetCurrentTargetPart()
 end
 
 RunService.RenderStepped:Connect(function()
-    local centerScreen = GetCenterOfScreen()
-    
+    local centerScreen = Util.GetCenterOfScreen()
+
     FOVCircle.Position = centerScreen
     FOVCircle.Radius = AimSettings.FOV * 10
     FOVCircle.Visible = AimSettings.DrawFOV and AimSettings.Enabled
@@ -295,20 +406,16 @@ local ESP_Settings = {
 
 local VisualsSection = Tabs.Visuals:AddSection("ESP Options")
 
-VisualsSection:AddToggle("ESP_Names", { Title = "Show Names", Default = false }):OnChanged(function(v) ESP_Settings.Names = v end)
-VisualsSection:AddToggle("ESP_Distance", { Title = "Show Distance", Default = false }):OnChanged(function(v) ESP_Settings.Distance = v end)
-VisualsSection:AddToggle("ESP_HealthBar", { Title = "Health Bar", Default = false }):OnChanged(function(v) ESP_Settings.HealthBar = v end)
-VisualsSection:AddToggle("ESP_Chams", { Title = "Chams (Highlight)", Default = false }):OnChanged(function(v) ESP_Settings.Chams = v end)
+Util.BindToggle(VisualsSection, "ESP_Names", { Title = "Show Names", Default = false }, ESP_Settings, "Names")
+Util.BindToggle(VisualsSection, "ESP_Distance", { Title = "Show Distance", Default = false }, ESP_Settings, "Distance")
+Util.BindToggle(VisualsSection, "ESP_HealthBar", { Title = "Health Bar", Default = false }, ESP_Settings, "HealthBar")
+Util.BindToggle(VisualsSection, "ESP_Chams", { Title = "Chams (Highlight)", Default = false }, ESP_Settings, "Chams")
 
-VisualsSection:AddSlider("ESP_TextSize", {
+Util.AddTextSizeSlider(VisualsSection, "ESP_TextSize", {
     Title = "Text Size",
     Description = "Размер шрифта имён и дистанции",
-    Default = 13,
-    Min = 8,
-    Max = 24,
-    Rounding = 0,
-    Callback = function(v) ESP_Settings.TextSize = v end
-})
+    Max = 24
+}, ESP_Settings)
 
 VisualsSection:AddColorpicker("ESP_Color", {
     Title = "ESP Color",
@@ -324,21 +431,12 @@ local WorldSection = Tabs.Visuals:AddSection("World & Environment")
 -- Настройки ESP ATMs
 local ATM_Settings = {
     Enabled = false,
-    TextSize = 14
+    TextSize = 14,
+    Color = Color3.fromRGB(255, 255, 0) -- Жёлтый
 }
 
-WorldSection:AddToggle("ESP_ATMs", { Title = "ESP ATMs", Default = false }):OnChanged(function(v)
-    ATM_Settings.Enabled = v
-end)
-
-WorldSection:AddSlider("ATM_TextSize", {
-    Title = "ATM Text Size",
-    Default = 14,
-    Min = 8,
-    Max = 26,
-    Rounding = 0,
-    Callback = function(v) ATM_Settings.TextSize = v end
-})
+Util.BindToggle(WorldSection, "ESP_ATMs", { Title = "ESP ATMs", Default = false }, ATM_Settings, "Enabled")
+Util.AddTextSizeSlider(WorldSection, "ATM_TextSize", { Title = "ATM Text Size" }, ATM_Settings)
 
 -- Настройки ESP Dealers & Armory
 local Shop_Settings = {
@@ -348,22 +446,9 @@ local Shop_Settings = {
     Color = Color3.fromRGB(170, 0, 255) -- Фиолетовый
 }
 
-WorldSection:AddToggle("ESP_Dealers", { Title = "ESP Dealers", Default = false }):OnChanged(function(v)
-    Shop_Settings.Dealers = v
-end)
-
-WorldSection:AddToggle("ESP_Armory", { Title = "ESP Armory (Only Text)", Default = false }):OnChanged(function(v)
-    Shop_Settings.Armory = v
-end)
-
-WorldSection:AddSlider("Shop_TextSize", {
-    Title = "Shops Text Size",
-    Default = 14,
-    Min = 8,
-    Max = 26,
-    Rounding = 0,
-    Callback = function(v) Shop_Settings.TextSize = v end
-})
+Util.BindToggle(WorldSection, "ESP_Dealers", { Title = "ESP Dealers", Default = false }, Shop_Settings, "Dealers")
+Util.BindToggle(WorldSection, "ESP_Armory", { Title = "ESP Armory (Only Text)", Default = false }, Shop_Settings, "Armory")
+Util.AddTextSizeSlider(WorldSection, "Shop_TextSize", { Title = "Shops Text Size" }, Shop_Settings)
 
 -- Настройки ESP Мусора (SpawnedPiles)
 local Piles_ESP_Settings = {
@@ -372,18 +457,8 @@ local Piles_ESP_Settings = {
     Color = Color3.fromRGB(255, 140, 0) -- Ярко-оранжевый
 }
 
-WorldSection:AddToggle("ESP_Piles", { Title = "ESP Piles (Мусор)", Default = false }):OnChanged(function(v)
-    Piles_ESP_Settings.Enabled = v
-end)
-
-WorldSection:AddSlider("Piles_TextSize", {
-    Title = "Piles Text Size",
-    Default = 14,
-    Min = 8,
-    Max = 26,
-    Rounding = 0,
-    Callback = function(v) Piles_ESP_Settings.TextSize = v end
-})
+Util.BindToggle(WorldSection, "ESP_Piles", { Title = "ESP Piles (Мусор)", Default = false }, Piles_ESP_Settings, "Enabled")
+Util.AddTextSizeSlider(WorldSection, "Piles_TextSize", { Title = "Piles Text Size" }, Piles_ESP_Settings)
 
 local DefaultLighting = {
     Brightness = Lighting.Brightness,
@@ -394,67 +469,76 @@ local DefaultLighting = {
     OutdoorAmbient = Lighting.OutdoorAmbient
 }
 
--- Fullbright
-local FullbrightEnabled = false
-WorldSection:AddToggle("World_Fullbright", { Title = "Fullbright", Default = false }):OnChanged(function(v)
-    FullbrightEnabled = v
-    if not v then
-        Lighting.Brightness = DefaultLighting.Brightness
-        Lighting.ClockTime = DefaultLighting.ClockTime
-        Lighting.GlobalShadows = DefaultLighting.GlobalShadows
+local function ApplyLighting(properties)
+    for name, value in pairs(properties) do
+        Lighting[name] = value
     end
-end)
+end
 
-RunService.RenderStepped:Connect(function()
-    if FullbrightEnabled then
-        Lighting.Brightness = 2
-        Lighting.ClockTime = 14
-        Lighting.GlobalShadows = false
+local function RestoreLighting(propertyNames)
+    for _, name in ipairs(propertyNames) do
+        Lighting[name] = DefaultLighting[name]
     end
-end)
+end
+
+-- Тоггл, который каждый кадр удерживает свои свойства Lighting и
+-- возвращает их к исходным значениям при выключении
+local function AddLightingToggle(id, options, propertyNames, getValues)
+    local state = { Enabled = false }
+
+    WorldSection:AddToggle(id, options):OnChanged(function(v)
+        state.Enabled = v
+        if v then
+            ApplyLighting(getValues())
+        else
+            RestoreLighting(propertyNames)
+        end
+    end)
+
+    RunService.RenderStepped:Connect(function()
+        if state.Enabled then
+            ApplyLighting(getValues())
+        end
+    end)
+
+    return state
+end
+
+-- Fullbright
+AddLightingToggle("World_Fullbright", { Title = "Fullbright", Default = false },
+    { "Brightness", "ClockTime", "GlobalShadows" },
+    function()
+        return { Brightness = 2, ClockTime = 14, GlobalShadows = false }
+    end)
 
 -- No Fog
-local NoFogEnabled = false
-WorldSection:AddToggle("World_NoFog", { Title = "No Fog", Default = false }):OnChanged(function(v)
-    NoFogEnabled = v
-    if not v then Lighting.FogEnd = DefaultLighting.FogEnd end
-end)
-
-RunService.RenderStepped:Connect(function()
-    if NoFogEnabled then Lighting.FogEnd = 1e6 end
-end)
+AddLightingToggle("World_NoFog", { Title = "No Fog", Default = false },
+    { "FogEnd" },
+    function()
+        return { FogEnd = 1e6 }
+    end)
 
 -- Custom Ambience
-local AmbienceEnabled = false
 local AmbienceColor = Color3.fromRGB(128, 0, 255)
 
-WorldSection:AddToggle("World_AmbienceToggle", { Title = "Custom Ambience", Default = false }):OnChanged(function(v)
-    AmbienceEnabled = v
-    if not v then
-        Lighting.Ambient = DefaultLighting.Ambient
-        Lighting.OutdoorAmbient = DefaultLighting.OutdoorAmbient
-    end
-end)
+local AmbienceState = AddLightingToggle("World_AmbienceToggle", { Title = "Custom Ambience", Default = false },
+    { "Ambient", "OutdoorAmbient" },
+    function()
+        return { Ambient = AmbienceColor, OutdoorAmbient = AmbienceColor }
+    end)
 
 WorldSection:AddColorpicker("World_AmbienceColor", {
     Title = "Ambience Color",
     Default = Color3.fromRGB(128, 0, 255)
 }):OnChanged(function(v)
     AmbienceColor = v
-    if AmbienceEnabled then
-        Lighting.Ambient = v
-        Lighting.OutdoorAmbient = v
-    end
-end)
-
-RunService.RenderStepped:Connect(function()
-    if AmbienceEnabled then
-        Lighting.Ambient = AmbienceColor
-        Lighting.OutdoorAmbient = AmbienceColor
+    if AmbienceState.Enabled then
+        ApplyLighting({ Ambient = v, OutdoorAmbient = v })
     end
 end)
 
 -- Custom Skybox
+local SkyboxPresetNames = { "Purple Nebula", "Night Sky", "Pink Sunset", "Cyberpunk" }
 local SkyboxPresets = {
     ["Purple Nebula"] = "rbxassetid://159454299",
     ["Night Sky"] = "rbxassetid://12064107",
@@ -466,17 +550,16 @@ local CurrentSky = nil
 local CustomSkyEnabled = false
 local SelectedSkyTexture = SkyboxPresets["Purple Nebula"]
 
+local SkyboxFaces = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" }
+
 local function ApplySkybox(assetId)
     if not CurrentSky then
         CurrentSky = Instance.new("Sky")
         CurrentSky.Name = "WywerusSky"
     end
-    CurrentSky.SkyboxBk = assetId
-    CurrentSky.SkyboxDn = assetId
-    CurrentSky.SkyboxFt = assetId
-    CurrentSky.SkyboxLf = assetId
-    CurrentSky.SkyboxRt = assetId
-    CurrentSky.SkyboxUp = assetId
+    for _, face in ipairs(SkyboxFaces) do
+        CurrentSky[face] = assetId
+    end
     CurrentSky.Parent = Lighting
 end
 
@@ -494,7 +577,7 @@ end)
 
 WorldSection:AddDropdown("World_SkyPresets", {
     Title = "Skybox Preset",
-    Values = { "Purple Nebula", "Night Sky", "Pink Sunset", "Cyberpunk" },
+    Values = SkyboxPresetNames,
     Multi = false,
     Default = 1,
     Callback = function(Value)
@@ -509,41 +592,41 @@ WorldSection:AddDropdown("World_SkyPresets", {
 
 local AutoSection = Tabs.Automatic:AddSection("Auto Options")
 
-local AutoMoneyPickup = false
-local AutoToolsPickup = false
-local AutoPilesPickup = false
-local AutoReloadEnabled = false
+local AutoSettings = {
+    Money = false,
+    Tools = false,
+    Piles = false,
+    Reload = false
+}
 
 local MONEY_RADIUS = 8     -- Радиус подбора денег
 local TOOLS_RADIUS = 8     -- Радиус подбора предметов
 local PILES_RADIUS = 8     -- Радиус подбора мусора
 local PICKUP_DELAY = 0.5   -- Задержка проверки
 
-AutoSection:AddToggle("Auto_Money", { 
-    Title = "Auto Pickup Cash", 
-    Description = "Подбирает наличные в области", 
-    Default = false 
-}):OnChanged(function(v) AutoMoneyPickup = v end)
+Util.BindToggle(AutoSection, "Auto_Money", {
+    Title = "Auto Pickup Cash",
+    Description = "Подбирает наличные в области",
+    Default = false
+}, AutoSettings, "Money")
 
-AutoSection:AddToggle("Auto_Tools", { 
-    Title = "Auto Pickup SpawnedTools", 
-    Description = "Подбирает предметы из Filter.SpawnedTools", 
-    Default = false 
-}):OnChanged(function(v) AutoToolsPickup = v end)
+Util.BindToggle(AutoSection, "Auto_Tools", {
+    Title = "Auto Pickup SpawnedTools",
+    Description = "Подбирает предметы из Filter.SpawnedTools",
+    Default = false
+}, AutoSettings, "Tools")
 
-AutoSection:AddToggle("Auto_Piles", { 
-    Title = "Auto Pickup Piles (Мусор)", 
-    Description = "Подбирает мусор из Filter.SpawnedPiles", 
-    Default = false 
-}):OnChanged(function(v) AutoPilesPickup = v end)
+Util.BindToggle(AutoSection, "Auto_Piles", {
+    Title = "Auto Pickup Piles (Мусор)",
+    Description = "Подбирает мусор из Filter.SpawnedPiles",
+    Default = false
+}, AutoSettings, "Piles")
 
-AutoSection:AddToggle("Auto_Reload", { 
-    Title = "Auto Reload", 
-    Description = "Авто-перезарядка", 
-    Default = false 
-}):OnChanged(function(v) 
-    AutoReloadEnabled = v 
-end)
+Util.BindToggle(AutoSection, "Auto_Reload", {
+    Title = "Auto Reload",
+    Description = "Авто-перезарядка",
+    Default = false
+}, AutoSettings, "Reload")
 
 ---------------------------------------------------------
 -- 4.1. Логика подбора ДЕНЕГ
@@ -572,8 +655,8 @@ local overlapParams = OverlapParams.new()
 overlapParams.FilterType = Enum.RaycastFilterType.Exclude
 
 local function processMoneyPickup(hrp)
-    if not AutoMoneyPickup then return end
-    
+    if not AutoSettings.Money then return end
+
     overlapParams.FilterDescendantsInstances = { hrp.Parent }
     local nearbyParts = workspace:GetPartBoundsInRadius(hrp.Position, MONEY_RADIUS, overlapParams)
 
@@ -590,45 +673,33 @@ local function processMoneyPickup(hrp)
 end
 
 ---------------------------------------------------------
--- 4.2. Логика подбора ПРЕДМЕТОВ (Filter.SpawnedTools)
+-- 4.2. Общая логика подбора по ProximityPrompt
+-- (Filter.SpawnedTools и Filter.SpawnedPiles)
 ---------------------------------------------------------
 
-local function getSpawnedToolsFolder()
-    local filterFolder = workspace:FindFirstChild("Filter")
-    if filterFolder then
-        return filterFolder:FindFirstChild("SpawnedTools")
-    end
-    return workspace:FindFirstChild("SpawnedTools", true)
+local function getPromptPosition(prompt)
+    local part = prompt:FindFirstAncestorWhichIsA("BasePart")
+    if part then return part.Position end
+
+    local model = prompt:FindFirstAncestorWhichIsA("Model")
+    return model and model:GetPivot().Position
 end
 
-local function processToolsPickup(hrpPosition)
-    if not AutoToolsPickup then return end
-
-    local folder = getSpawnedToolsFolder()
+local function processPromptPickup(folderName, hrpPosition, radius)
+    local folder = Util.GetFilterFolder(folderName)
     if not folder then return end
 
     for _, descendant in ipairs(folder:GetDescendants()) do
         if descendant:IsA("ProximityPrompt") then
             descendant.RequiresLineOfSight = false
-            
+
             if descendant.Enabled then
-                local part = descendant:FindFirstAncestorWhichIsA("BasePart")
-                local targetPosition = part and part.Position
+                local targetPosition = getPromptPosition(descendant)
 
-                if not targetPosition then
-                    local model = descendant:FindFirstAncestorWhichIsA("Model")
-                    if model then
-                        targetPosition = model:GetPivot().Position
-                    end
-                end
-
-                if targetPosition then
-                    local distance = (targetPosition - hrpPosition).Magnitude
-                    if distance <= TOOLS_RADIUS then
-                        if fireproximityprompt then
-                            fireproximityprompt(descendant, 0, true)
-                            fireproximityprompt(descendant)
-                        end
+                if targetPosition and (targetPosition - hrpPosition).Magnitude <= radius then
+                    if fireproximityprompt then
+                        fireproximityprompt(descendant, 0, true)
+                        fireproximityprompt(descendant)
                     end
                 end
             end
@@ -637,54 +708,7 @@ local function processToolsPickup(hrpPosition)
 end
 
 ---------------------------------------------------------
--- 4.3. Логика подбора МУСОРА (Filter.SpawnedPiles)
----------------------------------------------------------
-
-local function getSpawnedPilesFolder()
-    local filterFolder = workspace:FindFirstChild("Filter")
-    if filterFolder then
-        return filterFolder:FindFirstChild("SpawnedPiles")
-    end
-    return workspace:FindFirstChild("SpawnedPiles", true)
-end
-
-local function processPilesPickup(hrpPosition)
-    if not AutoPilesPickup then return end
-
-    local folder = getSpawnedPilesFolder()
-    if not folder then return end
-
-    for _, descendant in ipairs(folder:GetDescendants()) do
-        if descendant:IsA("ProximityPrompt") then
-            descendant.RequiresLineOfSight = false
-            
-            if descendant.Enabled then
-                local part = descendant:FindFirstAncestorWhichIsA("BasePart")
-                local targetPosition = part and part.Position
-
-                if not targetPosition then
-                    local model = descendant:FindFirstAncestorWhichIsA("Model")
-                    if model then
-                        targetPosition = model:GetPivot().Position
-                    end
-                end
-
-                if targetPosition then
-                    local distance = (targetPosition - hrpPosition).Magnitude
-                    if distance <= PILES_RADIUS then
-                        if fireproximityprompt then
-                            fireproximityprompt(descendant, 0, true)
-                            fireproximityprompt(descendant)
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-
----------------------------------------------------------
--- 4.4. ЛОГИКА АВТО-ПЕРЕЗАРЯДКИ
+-- 4.3. ЛОГИКА АВТО-ПЕРЕЗАРЯДКИ
 ---------------------------------------------------------
 
 local lastReloadTime = 0
@@ -717,8 +741,8 @@ local function getAmmoObjectWithDebug()
 end
 
 local function processAutoReload()
-    if not AutoReloadEnabled then return end
-    
+    if not AutoSettings.Reload then return end
+
     local ammoObject = getAmmoObjectWithDebug()
 
     if ammoObject then
@@ -740,8 +764,12 @@ task.spawn(function()
         pcall(function()
             if hrp then
                 processMoneyPickup(hrp)
-                processToolsPickup(hrp.Position)
-                processPilesPickup(hrp.Position)
+                if AutoSettings.Tools then
+                    processPromptPickup("SpawnedTools", hrp.Position, TOOLS_RADIUS)
+                end
+                if AutoSettings.Piles then
+                    processPromptPickup("SpawnedPiles", hrp.Position, PILES_RADIUS)
+                end
             end
             processAutoReload()
         end)
@@ -792,67 +820,8 @@ local AtmDrawables = {}
 local ShopDrawables = {}
 local PilesDrawables = {}
 
--- Настройка ATM
-local function SetupAtmESP(atmModel)
-    if AtmDrawables[atmModel] then return end
-
-    local text = Drawing.new("Text")
-    text.Visible = false
-    text.Center = true
-    text.Outline = true
-    text.Color = Color3.fromRGB(255, 255, 0)
-
-    local highlight = Instance.new("Highlight")
-    highlight.Enabled = false
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    highlight.FillColor = Color3.fromRGB(255, 255, 0)
-    highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
-    highlight.FillTransparency = 0.5
-    highlight.OutlineTransparency = 0
-
-    AtmDrawables[atmModel] = { Text = text, Highlight = highlight }
-end
-
--- Настройка Shopz (Dealers & Armory)
-local function SetupShopESP(model)
-    if ShopDrawables[model] then return end
-
-    local text = Drawing.new("Text")
-    text.Visible = false
-    text.Center = true
-    text.Outline = true
-    text.Color = Shop_Settings.Color
-
-    local highlight = Instance.new("Highlight")
-    highlight.Enabled = false
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    highlight.FillColor = Shop_Settings.Color
-    highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
-    highlight.FillTransparency = 0.5
-    highlight.OutlineTransparency = 0
-
-    ShopDrawables[model] = { Text = text, Highlight = highlight }
-end
-
--- Настройка ESP Мусора (SpawnedPiles)
-local function SetupPilesESP(obj)
-    if PilesDrawables[obj] then return end
-
-    local text = Drawing.new("Text")
-    text.Visible = false
-    text.Center = true
-    text.Outline = true
-    text.Color = Piles_ESP_Settings.Color
-
-    local highlight = Instance.new("Highlight")
-    highlight.Enabled = false
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    highlight.FillColor = Piles_ESP_Settings.Color
-    highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
-    highlight.FillTransparency = 0.5
-    highlight.OutlineTransparency = 0
-
-    PilesDrawables[obj] = { Text = text, Highlight = highlight }
+local function IsESPObject(instance)
+    return instance:IsA("Model") or instance:IsA("BasePart")
 end
 
 -- Настройка Игроков
@@ -870,21 +839,13 @@ end
 
 local function CreateDrawings(player)
     if player == LocalPlayer then return end
-    
+
     local drawings = {
-        Name = Drawing.new("Text"),
-        Distance = Drawing.new("Text"),
+        Name = Util.NewESPText(),
+        Distance = Util.NewESPText(),
         HealthOutline = Drawing.new("Square"),
         HealthBar = Drawing.new("Square")
     }
-
-    drawings.Name.Visible = false
-    drawings.Name.Center = true
-    drawings.Name.Outline = true
-
-    drawings.Distance.Visible = false
-    drawings.Distance.Center = true
-    drawings.Distance.Outline = true
 
     drawings.HealthOutline.Visible = false
     drawings.HealthOutline.Thickness = 1
@@ -895,11 +856,14 @@ local function CreateDrawings(player)
     drawings.HealthBar.Thickness = 1
     drawings.HealthBar.Filled = true
 
-    local highlight = Instance.new("Highlight")
-    highlight.Enabled = false
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    Drawables[player] = { Drawings = drawings, Highlight = Util.NewHighlight() }
+end
 
-    Drawables[player] = { Drawings = drawings, Highlight = highlight }
+local function HidePlayerESP(data)
+    for _, drawing in pairs(data.Drawings) do
+        drawing.Visible = false
+    end
+    data.Highlight.Enabled = false
 end
 
 Players.PlayerRemoving:Connect(ClearDrawings)
@@ -926,8 +890,8 @@ RunService.RenderStepped:Connect(function()
                 local headWorldPos = head.Position + Vector3.new(0, 0.5, 0)
                 local feetWorldPos = hrp.Position - Vector3.new(0, 3, 0)
 
-                local headScreenPos, headOnScreen = Camera:WorldToViewportPoint(headWorldPos)
-                local feetScreenPos, feetOnScreen = Camera:WorldToViewportPoint(feetWorldPos)
+                local headScreenPos, headOnScreen = Util.WorldToScreen(headWorldPos)
+                local feetScreenPos, feetOnScreen = Util.WorldToScreen(feetWorldPos)
 
                 if headOnScreen and feetOnScreen then
                     local topY = headScreenPos.Y
@@ -991,157 +955,79 @@ RunService.RenderStepped:Connect(function()
                         data.Highlight.Enabled = false
                     end
                 else
-                    data.Drawings.Name.Visible = false
-                    data.Drawings.Distance.Visible = false
-                    data.Drawings.HealthOutline.Visible = false
-                    data.Drawings.HealthBar.Visible = false
-                    data.Highlight.Enabled = false
+                    HidePlayerESP(data)
                 end
             else
-                data.Drawings.Name.Visible = false
-                data.Drawings.Distance.Visible = false
-                data.Drawings.HealthOutline.Visible = false
-                data.Drawings.HealthBar.Visible = false
-                data.Highlight.Enabled = false
+                HidePlayerESP(data)
             end
         end
     end
 
     -- 2. Рендеринг ESP ATMs (workspace.Map.ATMz)
-    local atmFolder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("ATMz")
+    local atmFolder = Util.GetMapFolder("ATMz")
     if atmFolder then
         for _, atm in ipairs(atmFolder:GetChildren()) do
-            if atm:IsA("Model") or atm:IsA("BasePart") then
-                if not AtmDrawables[atm] then SetupAtmESP(atm) end
-
-                local data = AtmDrawables[atm]
-                if data then
-                    if ATM_Settings.Enabled then
-                        local pivotPos = atm:GetPivot().Position
-                        local screenPos, onScreen = Camera:WorldToViewportPoint(pivotPos)
-
-                        if onScreen then
-                            data.Text.Size = ATM_Settings.TextSize
-                            data.Text.Text = "ATM"
-                            data.Text.Color = Color3.fromRGB(255, 255, 0)
-                            data.Text.Position = Vector2.new(screenPos.X, screenPos.Y)
-                            data.Text.Visible = true
-
-                            data.Highlight.Parent = atm
-                            data.Highlight.FillColor = Color3.fromRGB(255, 255, 0)
-                            data.Highlight.Enabled = true
-                        else
-                            data.Text.Visible = false
-                            data.Highlight.Enabled = false
-                        end
-                    else
-                        data.Text.Visible = false
-                        data.Highlight.Enabled = false
-                    end
-                end
+            if IsESPObject(atm) then
+                Util.RenderObjectESP(AtmDrawables, atm, {
+                    Enabled = ATM_Settings.Enabled,
+                    Label = "ATM",
+                    Color = ATM_Settings.Color,
+                    TextSize = ATM_Settings.TextSize,
+                    Highlight = true
+                })
             end
         end
     end
 
     -- 3. Рендеринг ESP Shopz (workspace.Map.Shopz)
-    local shopzFolder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Shopz")
+    local shopzFolder = Util.GetMapFolder("Shopz")
     if shopzFolder then
         for _, obj in ipairs(shopzFolder:GetChildren()) do
-            if obj:IsA("Model") or obj:IsA("BasePart") then
-                local isDealer = (obj.Name == "Dealer")
-                local isArmory = (obj.Name == "ArmoryDealer")
+            local isDealer = (obj.Name == "Dealer")
+            local isArmory = (obj.Name == "ArmoryDealer")
 
-                if isDealer or isArmory then
-                    if not ShopDrawables[obj] then SetupShopESP(obj) end
-
-                    local data = ShopDrawables[obj]
-                    if data then
-                        local shouldShow = (isDealer and Shop_Settings.Dealers) or (isArmory and Shop_Settings.Armory)
-
-                        if shouldShow then
-                            local pivotPos = obj:GetPivot().Position
-                            local screenPos, onScreen = Camera:WorldToViewportPoint(pivotPos)
-
-                            if onScreen then
-                                data.Text.Size = Shop_Settings.TextSize
-                                data.Text.Text = isDealer and "Dealer" or "Armory"
-                                data.Text.Color = Shop_Settings.Color
-                                data.Text.Position = Vector2.new(screenPos.X, screenPos.Y)
-                                data.Text.Visible = true
-
-                                if isDealer then
-                                    data.Highlight.Parent = obj
-                                    data.Highlight.FillColor = Shop_Settings.Color
-                                    data.Highlight.Enabled = true
-                                else
-                                    data.Highlight.Enabled = false
-                                end
-                            else
-                                data.Text.Visible = false
-                                data.Highlight.Enabled = false
-                            end
-                        else
-                            data.Text.Visible = false
-                            data.Highlight.Enabled = false
-                        end
-                    end
-                end
+            if IsESPObject(obj) and (isDealer or isArmory) then
+                Util.RenderObjectESP(ShopDrawables, obj, {
+                    Enabled = (isDealer and Shop_Settings.Dealers) or (isArmory and Shop_Settings.Armory),
+                    Label = isDealer and "Dealer" or "Armory",
+                    Color = Shop_Settings.Color,
+                    TextSize = Shop_Settings.TextSize,
+                    Highlight = isDealer -- у Armory только текст
+                })
             end
         end
     end
 
     -- 4. Рендеринг ESP Мусора (Filter.SpawnedPiles) с фиксом зависания текста и чамсов вплотную
-    local pilesFolder = getSpawnedPilesFolder()
+    local pilesFolder = Util.GetFilterFolder("SpawnedPiles")
     local activePiles = {}
 
     if pilesFolder then
+        local charHrp = Piles_ESP_Settings.Enabled and LocalPlayer.Character
+            and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+
         for _, obj in ipairs(pilesFolder:GetChildren()) do
-            if obj:IsA("Model") or obj:IsA("BasePart") then
+            if IsESPObject(obj) then
                 activePiles[obj] = true
-                if not PilesDrawables[obj] then SetupPilesESP(obj) end
 
-                local data = PilesDrawables[obj]
-                if data then
-                    if Piles_ESP_Settings.Enabled then
-                        local pivotPos = obj:GetPivot().Position
-                        local screenPos, onScreen = Camera:WorldToViewportPoint(pivotPos)
-                        local charHrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                        local distanceToPlayer = charHrp and (pivotPos - charHrp.Position).Magnitude or 999
+                local distanceToPlayer = charHrp and (obj:GetPivot().Position - charHrp.Position).Magnitude or 999
 
-                        if onScreen then
-                            data.Text.Size = Piles_ESP_Settings.TextSize
-                            data.Text.Text = "Pile"
-                            data.Text.Color = Piles_ESP_Settings.Color
-                            data.Text.Position = Vector2.new(screenPos.X, screenPos.Y)
-                            data.Text.Visible = true
-
-                            -- Отключаем Highlight, если подходим ближе 4 блоков, чтобы избежать багов роблекса
-                            if distanceToPlayer > 4 then
-                                data.Highlight.Parent = obj
-                                data.Highlight.FillColor = Piles_ESP_Settings.Color
-                                data.Highlight.Enabled = true
-                            else
-                                data.Highlight.Enabled = false
-                            end
-                        else
-                            data.Text.Visible = false
-                            data.Highlight.Enabled = false
-                        end
-                    else
-                        data.Text.Visible = false
-                        data.Highlight.Enabled = false
-                    end
-                end
+                Util.RenderObjectESP(PilesDrawables, obj, {
+                    Enabled = Piles_ESP_Settings.Enabled,
+                    Label = "Pile",
+                    Color = Piles_ESP_Settings.Color,
+                    TextSize = Piles_ESP_Settings.TextSize,
+                    -- Отключаем Highlight, если подходим ближе 4 блоков, чтобы избежать багов роблекса
+                    Highlight = distanceToPlayer > 4
+                })
             end
         end
     end
 
     -- Мгновенная очистка текста и чамсов удаленного/собранного мусора
-    for obj, data in pairs(PilesDrawables) do
+    for obj in pairs(PilesDrawables) do
         if not activePiles[obj] then
-            if data.Text then data.Text:Remove() end
-            if data.Highlight then data.Highlight:Destroy() end
-            PilesDrawables[obj] = nil
+            Util.RemoveObjectDrawables(PilesDrawables, obj)
         end
     end
 end)
