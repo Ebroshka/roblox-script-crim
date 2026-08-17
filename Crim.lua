@@ -1,6 +1,30 @@
-local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
-local SaveManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua"))()
-local InterfaceManager = loadstring(game:HttpGet("https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua"))()
+local SCRIPT_NAME = "Wywerus"
+
+local function loadRemoteModule(name, url)
+    local downloaded, source = pcall(game.HttpGet, game, url)
+    if not downloaded then
+        error(string.format("[%s] could not download %s from %s: %s", SCRIPT_NAME, name, url, tostring(source)), 0)
+    end
+
+    local chunk, compileError = loadstring(source)
+    if not chunk then
+        error(string.format("[%s] could not compile %s: %s", SCRIPT_NAME, name, tostring(compileError)), 0)
+    end
+
+    local ran, module = pcall(chunk)
+    if not ran then
+        error(string.format("[%s] %s errored while initialising: %s", SCRIPT_NAME, name, tostring(module)), 0)
+    end
+    if type(module) ~= "table" then
+        error(string.format("[%s] %s returned a %s instead of a module", SCRIPT_NAME, name, type(module)), 0)
+    end
+
+    return module
+end
+
+local Fluent = loadRemoteModule("Fluent", "https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua")
+local SaveManager = loadRemoteModule("SaveManager", "https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/SaveManager.lua")
+local InterfaceManager = loadRemoteModule("InterfaceManager", "https://raw.githubusercontent.com/dawid-scripts/Fluent/master/Addons/InterfaceManager.lua")
 
 -- Сервисы
 local Players = game:GetService("Players")
@@ -10,6 +34,85 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
+if not Camera then
+    error(string.format("[%s] workspace.CurrentCamera is not available", SCRIPT_NAME), 0)
+end
+
+---------------------------------------------------------
+-- Отчёты об ошибках
+---------------------------------------------------------
+
+local ERROR_REPORT_INTERVAL = 5
+local lastErrorReport = {}
+
+-- Сообщает об ошибке в консоль и в UI, не чаще одного раза в ERROR_REPORT_INTERVAL секунд на контекст
+local function reportError(context, err)
+    local message = string.format("[%s] %s: %s", SCRIPT_NAME, context, tostring(err))
+
+    local now = os.clock()
+    local last = lastErrorReport[context]
+    if last and (now - last) < ERROR_REPORT_INTERVAL then
+        return message
+    end
+    lastErrorReport[context] = now
+
+    warn(message)
+    pcall(function()
+        Fluent:Notify({ Title = SCRIPT_NAME, Content = message, Duration = 5 })
+    end)
+
+    return message
+end
+
+local function safeCall(context, fn, ...)
+    local results = table.pack(pcall(fn, ...))
+    if not results[1] then
+        reportError(context, results[2])
+        return false
+    end
+    return true, table.unpack(results, 2, results.n)
+end
+
+local function connectRenderStepped(context, callback)
+    return RunService.RenderStepped:Connect(function(...)
+        safeCall(context, callback, ...)
+    end)
+end
+
+if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then
+    error(string.format("[%s] this executor does not expose the Drawing library, ESP cannot run", SCRIPT_NAME), 0)
+end
+
+local function newDrawing(class)
+    local created, drawing = pcall(Drawing.new, class)
+    if not created then
+        error(string.format("[%s] could not create a %s drawing: %s", SCRIPT_NAME, class, tostring(drawing)), 0)
+    end
+    return drawing
+end
+
+local function removeDrawing(context, drawing)
+    if not drawing then return end
+    safeCall(context, function()
+        drawing:Remove()
+    end)
+end
+
+local function destroyInstance(context, instance)
+    if not instance then return end
+    safeCall(context, function()
+        instance:Destroy()
+    end)
+end
+
+-- fireproximityprompt есть не во всех исполнителях, поэтому о его отсутствии нужно сообщать
+local function firePrompt(prompt, ...)
+    if type(fireproximityprompt) ~= "function" then
+        reportError("Auto pickup", "this executor does not expose fireproximityprompt")
+        return false
+    end
+    return (safeCall("fireproximityprompt", fireproximityprompt, prompt, ...))
+end
 
 -- Глобальный список союзников
 _G.TeamList = {}
@@ -120,7 +223,7 @@ AimSection:AddDropdown("Aim_Priority2", {
 })
 
 -- Отрисовка FOV
-local FOVCircle = Drawing.new("Circle")
+local FOVCircle = newDrawing("Circle")
 FOVCircle.Thickness = 1.5
 FOVCircle.Color = Color3.fromRGB(255, 0, 0)
 FOVCircle.Filled = false
@@ -260,7 +363,7 @@ local function GetCurrentTargetPart()
     return nil
 end
 
-RunService.RenderStepped:Connect(function()
+connectRenderStepped("Aim assist", function()
     local centerScreen = GetCenterOfScreen()
     
     FOVCircle.Position = centerScreen
@@ -405,7 +508,7 @@ WorldSection:AddToggle("World_Fullbright", { Title = "Fullbright", Default = fal
     end
 end)
 
-RunService.RenderStepped:Connect(function()
+connectRenderStepped("Fullbright", function()
     if FullbrightEnabled then
         Lighting.Brightness = 2
         Lighting.ClockTime = 14
@@ -420,7 +523,7 @@ WorldSection:AddToggle("World_NoFog", { Title = "No Fog", Default = false }):OnC
     if not v then Lighting.FogEnd = DefaultLighting.FogEnd end
 end)
 
-RunService.RenderStepped:Connect(function()
+connectRenderStepped("No fog", function()
     if NoFogEnabled then Lighting.FogEnd = 1e6 end
 end)
 
@@ -447,7 +550,7 @@ WorldSection:AddColorpicker("World_AmbienceColor", {
     end
 end)
 
-RunService.RenderStepped:Connect(function()
+connectRenderStepped("Custom ambience", function()
     if AmbienceEnabled then
         Lighting.Ambient = AmbienceColor
         Lighting.OutdoorAmbient = AmbienceColor
@@ -582,9 +685,7 @@ local function processMoneyPickup(hrp)
             or (part.Parent and part.Parent:FindFirstChildWhichIsA("ProximityPrompt"))
 
         if prompt and prompt.Enabled and isMoneyPrompt(prompt) then
-            if fireproximityprompt then
-                fireproximityprompt(prompt)
-            end
+            firePrompt(prompt)
         end
     end
 end
@@ -625,10 +726,8 @@ local function processToolsPickup(hrpPosition)
                 if targetPosition then
                     local distance = (targetPosition - hrpPosition).Magnitude
                     if distance <= TOOLS_RADIUS then
-                        if fireproximityprompt then
-                            fireproximityprompt(descendant, 0, true)
-                            fireproximityprompt(descendant)
-                        end
+                        firePrompt(descendant, 0, true)
+                        firePrompt(descendant)
                     end
                 end
             end
@@ -672,10 +771,8 @@ local function processPilesPickup(hrpPosition)
                 if targetPosition then
                     local distance = (targetPosition - hrpPosition).Magnitude
                     if distance <= PILES_RADIUS then
-                        if fireproximityprompt then
-                            fireproximityprompt(descendant, 0, true)
-                            fireproximityprompt(descendant)
-                        end
+                        firePrompt(descendant, 0, true)
+                        firePrompt(descendant)
                     end
                 end
             end
@@ -722,6 +819,11 @@ local function processAutoReload()
     local ammoObject = getAmmoObjectWithDebug()
 
     if ammoObject then
+        if not ammoObject:IsA("ValueBase") then
+            reportError("Auto reload", string.format("SERVER_Ammo is a %s, expected a value object", ammoObject.ClassName))
+            return
+        end
+
         local currentAmmo = ammoObject.Value
         if type(currentAmmo) == "number" and currentAmmo == 0 then
             forcePressR()
@@ -736,15 +838,13 @@ task.spawn(function()
         
         local character = LocalPlayer.Character
         local hrp = character and character:FindFirstChild("HumanoidRootPart")
-        
-        pcall(function()
-            if hrp then
-                processMoneyPickup(hrp)
-                processToolsPickup(hrp.Position)
-                processPilesPickup(hrp.Position)
-            end
-            processAutoReload()
-        end)
+
+        if hrp then
+            safeCall("Auto pickup cash", processMoneyPickup, hrp)
+            safeCall("Auto pickup tools", processToolsPickup, hrp.Position)
+            safeCall("Auto pickup piles", processPilesPickup, hrp.Position)
+        end
+        safeCall("Auto reload", processAutoReload)
     end
 end)
 
@@ -779,7 +879,9 @@ TeamSection:AddButton({
     Title = "Обновить список игроков",
     Description = "Обновляет ники игроков на сервере",
     Callback = function()
-        TeamDropdown:SetValues(GetPlayerNames())
+        safeCall("Refresh team list", function()
+            TeamDropdown:SetValues(GetPlayerNames())
+        end)
     end
 })
 
@@ -796,7 +898,7 @@ local PilesDrawables = {}
 local function SetupAtmESP(atmModel)
     if AtmDrawables[atmModel] then return end
 
-    local text = Drawing.new("Text")
+    local text = newDrawing("Text")
     text.Visible = false
     text.Center = true
     text.Outline = true
@@ -817,7 +919,7 @@ end
 local function SetupShopESP(model)
     if ShopDrawables[model] then return end
 
-    local text = Drawing.new("Text")
+    local text = newDrawing("Text")
     text.Visible = false
     text.Center = true
     text.Outline = true
@@ -838,7 +940,7 @@ end
 local function SetupPilesESP(obj)
     if PilesDrawables[obj] then return end
 
-    local text = Drawing.new("Text")
+    local text = newDrawing("Text")
     text.Visible = false
     text.Center = true
     text.Outline = true
@@ -857,25 +959,26 @@ end
 
 -- Настройка Игроков
 local function ClearDrawings(player)
-    if Drawables[player] then
-        for _, drawing in pairs(Drawables[player].Drawings) do
-            drawing:Remove()
-        end
-        if Drawables[player].Highlight then
-            Drawables[player].Highlight:Destroy()
-        end
-        Drawables[player] = nil
+    local data = Drawables[player]
+    if not data then return end
+
+    -- Ссылка удаляется до очистки, чтобы сбой удаления не оставил игрока в таблице
+    Drawables[player] = nil
+
+    for _, drawing in pairs(data.Drawings) do
+        removeDrawing("Player ESP cleanup", drawing)
     end
+    destroyInstance("Player ESP cleanup", data.Highlight)
 end
 
 local function CreateDrawings(player)
     if player == LocalPlayer then return end
     
     local drawings = {
-        Name = Drawing.new("Text"),
-        Distance = Drawing.new("Text"),
-        HealthOutline = Drawing.new("Square"),
-        HealthBar = Drawing.new("Square")
+        Name = newDrawing("Text"),
+        Distance = newDrawing("Text"),
+        HealthOutline = newDrawing("Square"),
+        HealthBar = newDrawing("Square")
     }
 
     drawings.Name.Visible = false
@@ -905,7 +1008,7 @@ end
 Players.PlayerRemoving:Connect(ClearDrawings)
 
 -- Рендер-цикл
-RunService.RenderStepped:Connect(function()
+connectRenderStepped("ESP render", function()
     -- 1. Рендеринг Игроков
     for _, player in pairs(Players:GetPlayers()) do
         if player ~= LocalPlayer then
@@ -1139,9 +1242,9 @@ RunService.RenderStepped:Connect(function()
     -- Мгновенная очистка текста и чамсов удаленного/собранного мусора
     for obj, data in pairs(PilesDrawables) do
         if not activePiles[obj] then
-            if data.Text then data.Text:Remove() end
-            if data.Highlight then data.Highlight:Destroy() end
             PilesDrawables[obj] = nil
+            removeDrawing("Piles ESP cleanup", data.Text)
+            destroyInstance("Piles ESP cleanup", data.Highlight)
         end
     end
 end)
@@ -1159,15 +1262,21 @@ SaveManager:SetIgnoreIndexes({})
 InterfaceManager:SetFolder("WywerusHub")
 SaveManager:SetFolder("WywerusHub/configs")
 
-InterfaceManager:BuildInterfaceSection(Tabs.Settings)
-SaveManager:BuildConfigSection(Tabs.Settings)
+safeCall("Interface section", function()
+    InterfaceManager:BuildInterfaceSection(Tabs.Settings)
+end)
+safeCall("Config section", function()
+    SaveManager:BuildConfigSection(Tabs.Settings)
+end)
 
 Window:SelectTab(1)
 
 Fluent:Notify({
-    Title = "Wywerus",
+    Title = SCRIPT_NAME,
     Content = "Баг с текстом и чамсами мусора исправлен!",
     Duration = 3
 })
 
-SaveManager:LoadAutoloadConfig()
+safeCall("Autoload config", function()
+    SaveManager:LoadAutoloadConfig()
+end)
